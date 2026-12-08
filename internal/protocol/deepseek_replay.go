@@ -65,8 +65,8 @@ func (r *DeepSeekReplay) Prepare(req *AnthropicRequest) {
 		return
 	}
 	req.Thinking = &AnthropicThinking{Type: "enabled"}
-	for i := range req.Messages {
-		msg := &req.Messages[i]
+	messages := req.Messages[:0]
+	for _, msg := range req.Messages {
 		blocks := make([]AnthropicContentBlock, 0, len(msg.Content))
 		seen := make(map[string]int)
 		for _, b := range msg.Content {
@@ -90,8 +90,12 @@ func (r *DeepSeekReplay) Prepare(req *AnthropicRequest) {
 			}
 			blocks = append(blocks, b)
 		}
-		msg.Content = blocks
+		if len(blocks) > 0 {
+			msg.Content = blocks
+			messages = append(messages, msg)
+		}
 	}
+	req.Messages = messages
 }
 
 // Disable explicitly disables thinking for this request, retaining text and
