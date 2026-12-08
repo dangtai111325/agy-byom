@@ -62,17 +62,54 @@ func TestDeepSeekStreamingReplayWithoutSignature(t *testing.T) {
 	}
 }
 
-func TestDeepSeekExplicitDisable(t *testing.T) {
+func TestDeepSeekAlwaysThinking(t *testing.T) {
 	r := testDeepSeekReplay("deepseek/session", NewReplayCache(20, 1<<20, time.Hour))
 	req := &AnthropicRequest{OutputConfig: &AnthropicOutputConfig{Effort: "max"}, Messages: []AnthropicMessage{
 		{Role: "assistant", Content: []AnthropicContentBlock{{Type: "thinking", Thinking: "foreign"}, {Type: "text", Text: "answer"}}},
 		{Role: "user", Content: []AnthropicContentBlock{{Type: "text", Text: "next"}}},
 	}}
 	r.Prepare(req)
-	if req.Thinking == nil || req.Thinking.Type != "disabled" || req.OutputConfig != nil || len(req.Messages[0].Content) != 1 || req.Messages[0].Content[0].Text != "answer" {
-		t.Fatalf("unexpected disabled request: %+v", req)
+	if req.Thinking == nil || req.Thinking.Type != "enabled" || req.OutputConfig == nil || req.OutputConfig.Effort != "max" || len(req.Messages[0].Content) != 1 || req.Messages[0].Content[0].Text != "answer" {
+		t.Fatalf("unexpected thinking request: %+v", req)
 	}
 	if !IsDeepSeekMissingThinkingError("The `content[].thinking` in the thinking mode must be passed back to the API.") || IsDeepSeekMissingThinkingError("invalid model") {
 		t.Fatal("incorrect retry matching")
+	}
+}
+
+func TestDeepSeekRepairsOnlyCompletedUnreplayableCalls(t *testing.T) {
+	r := testDeepSeekReplay("deepseek/session", NewReplayCache(20, 1<<20, time.Hour))
+	r.store("known", "read", []AnthropicContentBlock{{Type: "thinking", Thinking: "authentic"}})
+	req := &AnthropicRequest{
+		Thinking:     &AnthropicThinking{Type: "disabled"},
+		OutputConfig: &AnthropicOutputConfig{Effort: "max"},
+		ToolChoice:    &AnthropicToolChoice{Type: "any"},
+		Messages:     []AnthropicMessage{
+			{Role: "assistant", Content: []AnthropicContentBlock{
+				{Type: "tool_use", ID: "foreign", Name: "read", Input: map[string]any{"path": "a.go"}},
+				{Type: "tool_use", ID: "known", Name: "read"},
+			}},
+			{Role: "user", Content: []AnthropicContentBlock{
+				{Type: "tool_result", ToolUseID: "foreign", Content: "foreign output"},
+				{Type: "tool_result", ToolUseID: "known", Content: "known output"},
+			}},
+		},
+	}
+	r.Prepare(req)
+	if !r.RepairMissingToolHistory(req) {
+		t.Fatal("expected missing history repair")
+	}
+	if req.Thinking.Type != "enabled" || req.OutputConfig.Effort != "max" || req.ToolChoice.Type != "auto" {
+		t.Fatal("repair changed thinking or left invalid forced tool choice")
+	}
+	assistant, user := req.Messages[0].Content, req.Messages[1].Content
+	if len(assistant) != 3 || assistant[0].Thinking != "authentic" || assistant[1].Type != "text" || !strings.Contains(assistant[1].Text, "a.go") || assistant[2].ID != "known" {
+		t.Fatalf("unexpected assistant history: %+v", assistant)
+	}
+	if len(user) != 2 || user[0].ToolUseID != "known" || !strings.Contains(user[1].Text, "foreign output") {
+		t.Fatalf("unexpected user history: %+v", user)
+	}
+	if r.RepairMissingToolHistory(req) {
+		t.Fatal("repair should be idempotent")
 	}
 }

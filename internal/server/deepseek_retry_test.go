@@ -47,8 +47,15 @@ func TestDeepSeekMissingThinkingRetry(t *testing.T) {
 					}
 					return &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.errorText))}, nil
 				}
-				if body.Thinking == nil || body.Thinking.Type != "disabled" || body.OutputConfig != nil {
-					t.Fatalf("retry did not disable thinking: %+v", body)
+				if body.Thinking == nil || body.Thinking.Type != "enabled" || body.OutputConfig == nil || body.OutputConfig.Effort != "high" {
+					t.Fatalf("retry lost thinking: %+v", body)
+				}
+				for _, msg := range body.Messages {
+					for _, block := range msg.Content {
+						if block.Type == "tool_use" || block.Type == "tool_result" {
+							t.Fatal("unreplayable historical pair was not repaired")
+						}
+					}
 				}
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`))}, nil
 			})}}
@@ -60,14 +67,18 @@ func TestDeepSeekMissingThinkingRetry(t *testing.T) {
 				Provider: config.ProviderConfig{ID: "deepseek", BaseURL: "https://api.deepseek.com/anthropic"},
 				Model: model, Ref: "deepseek/deepseek-flash",
 			}
-			req := &protocol.GeminiRequest{Contents: []protocol.GeminiContent{{Role: "user", Parts: []protocol.GeminiPart{{Text: "test"}}}}}
+			req := &protocol.GeminiRequest{Contents: []protocol.GeminiContent{
+				{Role: "user", Parts: []protocol.GeminiPart{{Text: "test"}}},
+				{Role: "model", Parts: []protocol.GeminiPart{{FunctionCall: &protocol.GeminiFunctionCall{ID: "foreign-call", Name: "read", Args: map[string]any{"path": "a.go"}}}}},
+				{Role: "user", Parts: []protocol.GeminiPart{{FunctionResponse: &protocol.GeminiFunctionResponse{ID: "foreign-call", Name: "read", Response: map[string]any{"output": "data"}}}}},
+			}}
 			var effort string
 			code, _, _, err := s.executeAnthropicTarget(context.Background(), httptest.NewRecorder(), cfg, req, target, false, false, &effort)
 			if calls != tc.wantCalls || code != tc.wantCode || (err == nil) != (tc.wantCode == 200) {
 				t.Fatalf("calls=%d code=%d err=%v", calls, code, err)
 			}
-			if tc.wantCalls == 2 && effort != "off" {
-				t.Fatalf("retry effort=%q, want off", effort)
+			if effort != "high" {
+				t.Fatalf("effort=%q, want high", effort)
 			}
 		})
 	}

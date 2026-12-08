@@ -60,14 +60,28 @@ func (r *DeepSeekReplay) Prepare(req *AnthropicRequest) {
 	if r == nil {
 		return
 	}
-	if req.Thinking == nil || req.Thinking.Type == "disabled" {
-		r.Disable(req)
-		return
-	}
+	// This adapter deliberately keeps DeepSeek Flash in thinking mode, even
+	// if an Antigravity utility request asks for off or a tiny token budget.
 	req.Thinking = &AnthropicThinking{Type: "enabled"}
+	effort := "high"
+	if req.OutputConfig != nil {
+		switch strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort)) {
+		case "minimal", "low":
+			effort = "low"
+		case "max", "ultra":
+			effort = "max"
+		}
+	}
+	req.OutputConfig = &AnthropicOutputConfig{Effort: effort}
+	// Forced client tool selection is invalid in DeepSeek thinking mode.
+	// Let the model choose tools instead, without turning thinking off.
+	if req.ToolChoice != nil && (req.ToolChoice.Type == "any" || req.ToolChoice.Type == "tool") {
+		req.ToolChoice = &AnthropicToolChoice{Type: "auto"}
+	}
 	messages := req.Messages[:0]
 	for _, msg := range req.Messages {
 		blocks := make([]AnthropicContentBlock, 0, len(msg.Content))
+		var thinking []AnthropicContentBlock
 		seen := make(map[string]int)
 		for _, b := range msg.Content {
 			if b.Type == "thinking" {
@@ -83,7 +97,7 @@ func (r *DeepSeekReplay) Prepare(req *AnthropicRequest) {
 					key := string(raw)
 					occurrences[key]++
 					if occurrences[key] > seen[key] {
-						blocks = append(blocks, thought)
+						thinking = append(thinking, thought)
 						seen[key] = occurrences[key]
 					}
 				}
@@ -91,32 +105,71 @@ func (r *DeepSeekReplay) Prepare(req *AnthropicRequest) {
 			blocks = append(blocks, b)
 		}
 		if len(blocks) > 0 {
-			msg.Content = blocks
+			msg.Content = append(thinking, blocks...)
 			messages = append(messages, msg)
 		}
 	}
 	req.Messages = messages
 }
 
-// Disable explicitly disables thinking for this request, retaining text and
-// tool history. DeepSeek otherwise enables thinking by default.
-func (r *DeepSeekReplay) Disable(req *AnthropicRequest) {
-	req.Thinking = &AnthropicThinking{Type: "disabled"}
-	req.OutputConfig = nil
-	messages := req.Messages[:0]
-	for _, msg := range req.Messages {
-		blocks := msg.Content[:0]
-		for _, b := range msg.Content {
-			if b.Type != "thinking" {
-				blocks = append(blocks, b)
+// RepairMissingToolHistory is a narrow recovery for an upstream rejection
+// of thinking replay. Completed calls without authentic cached thinking can
+// originate in another model or an expired/restarted gateway. Represent their
+// exact arguments and results as historical text, not new executable calls.
+// Preserve valid DeepSeek tool pairs. Never invent reasoning or disable it.
+func (r *DeepSeekReplay) RepairMissingToolHistory(req *AnthropicRequest) bool {
+	if r == nil {
+		return false
+	}
+	changed := false
+	for i := 0; i+1 < len(req.Messages); i++ {
+		assistant, user := &req.Messages[i], &req.Messages[i+1]
+		if assistant.Role != "assistant" || user.Role != "user" {
+			continue
+		}
+		results := make(map[string]int)
+		for _, b := range user.Content {
+			if b.Type == "tool_result" {
+				results[b.ToolUseID]++
 			}
 		}
-		if len(blocks) > 0 {
-			msg.Content = blocks
-			messages = append(messages, msg)
+		calls := make(map[string]int)
+		for _, b := range assistant.Content {
+			if b.Type == "tool_use" {
+				calls[b.ID]++
+			}
 		}
+		converted := make(map[string]bool)
+		for j, b := range assistant.Content {
+			if b.Type != "tool_use" || b.ID == "" || calls[b.ID] != 1 || results[b.ID] != 1 || len(r.lookup(b.ID, b.Name)) != 0 {
+				continue
+			}
+			raw, err := json.Marshal(b)
+			if err != nil {
+				continue
+			}
+			assistant.Content[j] = AnthropicContentBlock{Type: "text", Text: "[Historical tool call, already completed; not a new call]\n" + string(raw)}
+			converted[b.ID] = true
+			changed = true
+		}
+		if len(converted) == 0 {
+			continue
+		}
+		var kept, other []AnthropicContentBlock
+		for _, b := range user.Content {
+			if b.Type == "tool_result" && converted[b.ToolUseID] {
+				raw, _ := json.Marshal(b)
+				b = AnthropicContentBlock{Type: "text", Text: "[Historical tool result]\n" + string(raw)}
+			}
+			if b.Type == "tool_result" {
+				kept = append(kept, b)
+			} else {
+				other = append(other, b)
+			}
+		}
+		user.Content = append(kept, other...)
 	}
-	req.Messages = messages
+	return changed
 }
 
 // IsDeepSeekMissingThinkingError matches only the specific replay error,

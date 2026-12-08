@@ -357,6 +357,18 @@ func (s *Server) executeAnthropicTarget(
 	var deepSeek *protocol.DeepSeekReplay
 	if u, parseErr := url.Parse(target.Provider.BaseURL); parseErr == nil && u.Scheme == "https" && strings.EqualFold(u.Hostname(), "api.deepseek.com") && target.Model.ID == "deepseek-flash" {
 		deepSeek = protocol.NewDeepSeekReplay(target.Provider.ID + "/" + target.Model.ID + "\x00" + gReq.SessionID)
+		// Keep the configured effort when the generic translator skipped
+		// output_config (for example, a tiny background request).
+		if aReq.OutputConfig == nil {
+			effort := target.EffortOverride
+			if effort == "" && gReq.GenerationConfig != nil && gReq.GenerationConfig.ThinkingConfig != nil {
+				effort = gReq.GenerationConfig.ThinkingConfig.ThinkingLevel
+			}
+			if effort == "" || strings.EqualFold(effort, "off") {
+				effort = target.Model.Thinking.DefaultLevel
+			}
+			aReq.OutputConfig = &protocol.AnthropicOutputConfig{Effort: effort}
+		}
 		deepSeek.Prepare(aReq)
 	}
 	if actualEffort != nil {
@@ -393,21 +405,17 @@ func (s *Server) executeAnthropicTarget(
 		applyProviderAuth(httpReq, target.Provider)
 
 		resp, reqErr = s.httpClient.Do(httpReq)
-		// A rejected request has not emitted any tool call to the client.
-		// Recover once, on the same provider, only for the explicit missing
-		// thinking error. Do not change the saved model configuration.
-		if deepSeek != nil && !deepSeekRetried && reqErr == nil && resp.StatusCode == http.StatusBadRequest && aReq.Thinking != nil && aReq.Thinking.Type != "disabled" {
+		// Keep thinking enabled on every attempt. Only repair completed
+		// history with missing replay data, and retry at most once before
+		// any response/tool call has been delivered to the client.
+		if deepSeek != nil && !deepSeekRetried && reqErr == nil && resp.StatusCode == http.StatusBadRequest {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 			_ = resp.Body.Close()
-			if protocol.IsDeepSeekMissingThinkingError(string(errBody)) {
+			if protocol.IsDeepSeekMissingThinkingError(string(errBody)) && deepSeek.RepairMissingToolHistory(aReq) {
 				deepSeekRetried = true
-				deepSeek.Disable(aReq)
 				payload, err = json.Marshal(aReq)
 				if err != nil {
 					return http.StatusInternalServerError, 0, protocol.UsageSnapshot{}, err
-				}
-				if actualEffort != nil {
-					*actualEffort = "off"
 				}
 				resp = nil
 				try--
