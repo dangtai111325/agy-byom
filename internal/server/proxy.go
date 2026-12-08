@@ -354,6 +354,11 @@ func (s *Server) executeAnthropicTarget(
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
 	}
+	var deepSeek *protocol.DeepSeekReplay
+	if u, parseErr := url.Parse(target.Provider.BaseURL); parseErr == nil && u.Scheme == "https" && strings.EqualFold(u.Hostname(), "api.deepseek.com") && target.Model.ID == "deepseek-flash" {
+		deepSeek = protocol.NewDeepSeekReplay(target.Provider.ID + "/" + target.Model.ID + "\x00" + gReq.SessionID)
+		deepSeek.Prepare(aReq)
+	}
 	if actualEffort != nil {
 		*actualEffort = anthropicWireEffort(aReq)
 	}
@@ -373,6 +378,7 @@ func (s *Server) executeAnthropicTarget(
 
 	var resp *http.Response
 	var reqErr error
+	deepSeekRetried := false
 
 	for try := 0; try <= retries; try++ {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
@@ -387,6 +393,28 @@ func (s *Server) executeAnthropicTarget(
 		applyProviderAuth(httpReq, target.Provider)
 
 		resp, reqErr = s.httpClient.Do(httpReq)
+		// A rejected request has not emitted any tool call to the client.
+		// Recover once, on the same provider, only for the explicit missing
+		// thinking error. Do not change the saved model configuration.
+		if deepSeek != nil && !deepSeekRetried && reqErr == nil && resp.StatusCode == http.StatusBadRequest && aReq.Thinking != nil && aReq.Thinking.Type != "disabled" {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+			_ = resp.Body.Close()
+			if protocol.IsDeepSeekMissingThinkingError(string(errBody)) {
+				deepSeekRetried = true
+				deepSeek.Disable(aReq)
+				payload, err = json.Marshal(aReq)
+				if err != nil {
+					return http.StatusInternalServerError, 0, protocol.UsageSnapshot{}, err
+				}
+				if actualEffort != nil {
+					*actualEffort = "off"
+				}
+				resp = nil
+				try--
+				continue
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(errBody))
+		}
 		if reqErr == nil && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
 			break
 		}
@@ -425,7 +453,7 @@ func (s *Server) executeAnthropicTarget(
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&aResp); err != nil {
 			return http.StatusBadGateway, ttft, protocol.UsageSnapshot{}, fmt.Errorf("decode upstream unary response: %w", err)
 		}
-		gResp, usage := protocol.AnthropicUnaryToGemini(&aResp, target.Ref, protocol.NewToolResponseContext(gReq))
+		gResp, usage := protocol.AnthropicUnaryToGemini(&aResp, target.Ref, protocol.NewToolResponseContext(gReq), deepSeek)
 		w.Header().Set("X-BYOM-Provider", target.Provider.ID)
 		w.Header().Set("X-BYOM-Model", target.Model.ID)
 		w.Header().Set("X-BYOM-Route", target.Reason)
@@ -483,7 +511,7 @@ func (s *Server) executeAnthropicTarget(
 			flusher.Flush()
 		}
 		return nil
-	}, protocol.NewToolResponseContext(gReq))
+	}, protocol.NewToolResponseContext(gReq), deepSeek)
 
 	if !wantSSE && streamErr == nil {
 		_, _ = io.WriteString(w, "]")
