@@ -83,7 +83,7 @@ func TestDeepSeekRepairsOnlyCompletedUnreplayableCalls(t *testing.T) {
 	req := &AnthropicRequest{
 		Thinking:     &AnthropicThinking{Type: "disabled"},
 		OutputConfig: &AnthropicOutputConfig{Effort: "max"},
-		ToolChoice:    &AnthropicToolChoice{Type: "any"},
+		ToolChoice:   &AnthropicToolChoice{Type: "any"},
 		Messages:     []AnthropicMessage{
 			{Role: "assistant", Content: []AnthropicContentBlock{
 				{Type: "tool_use", ID: "foreign", Name: "read", Input: map[string]any{"path": "a.go"}},
@@ -111,5 +111,20 @@ func TestDeepSeekRepairsOnlyCompletedUnreplayableCalls(t *testing.T) {
 	}
 	if r.RepairMissingToolHistory(req) {
 		t.Fatal("repair should be idempotent")
+	}
+}
+
+func TestDeepSeekMissingHistoryDoesNotInventThinking(t *testing.T) {
+	r := testDeepSeekReplay("deepseek/session", NewReplayCache(20, 1<<20, time.Hour))
+	req := &AnthropicRequest{
+		Thinking: &AnthropicThinking{Type: "disabled"},
+		Messages: []AnthropicMessage{
+			{Role: "assistant", Content: []AnthropicContentBlock{{Type: "tool_use", ID: "incomplete", Name: "read"}}},
+			{Role: "user", Content: []AnthropicContentBlock{{Type: "text", Text: "next"}}},
+		},
+	}
+	r.Prepare(req)
+	if r.RepairMissingToolHistory(req) || req.Thinking.Type != "enabled" || req.Messages[0].Content[0].Type != "tool_use" {
+		t.Fatal("incomplete history should not be fabricated or converted")
 	}
 }
