@@ -369,7 +369,7 @@ func (s *Server) executeAnthropicTarget(
 			}
 			aReq.OutputConfig = &protocol.AnthropicOutputConfig{Effort: effort}
 		}
-		deepSeek.Prepare(aReq)
+		deepSeek.Prepare(aReq, gReq)
 	}
 	if actualEffort != nil {
 		*actualEffort = anthropicWireEffort(aReq)

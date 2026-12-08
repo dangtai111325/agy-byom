@@ -128,3 +128,31 @@ func TestDeepSeekMissingHistoryDoesNotInventThinking(t *testing.T) {
 		t.Fatal("incomplete history should not be fabricated or converted")
 	}
 }
+
+func TestDeepSeekTextThinkingRequiresExactOriginalThought(t *testing.T) {
+	r := testDeepSeekReplay("deepseek/session", NewReplayCache(20, 1<<20, time.Hour))
+	AnthropicUnaryToGemini(&AnthropicResponse{Content: []AnthropicContentBlock{
+		{Type: "thinking", Thinking: "real original thought"},
+		{Type: "text", Text: "answer"},
+	}}, "deepseek", r)
+	for _, thought := range []string{"real original thought", "foreign thought", ""} {
+		req := &AnthropicRequest{Messages: []AnthropicMessage{
+			{Role: "assistant", Content: []AnthropicContentBlock{{Type: "text", Text: "answer"}}},
+			{Role: "user", Content: []AnthropicContentBlock{{Type: "text", Text: "continue"}}},
+		}}
+		source := &GeminiRequest{Contents: []GeminiContent{{Role: "model", Parts: []GeminiPart{{Thought: true, Text: thought}, {Text: "answer"}}}}}
+		r.Prepare(req, source)
+		if thought == "real original thought" {
+			if req.Messages[0].Content[0].Thinking != thought || r.RepairMissingToolHistory(req) {
+				t.Fatal("authentic thinking not preserved")
+			}
+		} else {
+			if req.Messages[0].Content[0].Type != "text" || !r.RepairMissingToolHistory(req) || req.Messages[0].Role != "user" || !strings.Contains(req.Messages[0].Content[0].Text, "answer") {
+				t.Fatal("unverified response should become historical context on recovery")
+			}
+		}
+		if req.Thinking.Type != "enabled" {
+			t.Fatal("thinking must stay on")
+		}
+	}
+}

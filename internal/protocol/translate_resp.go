@@ -31,6 +31,8 @@ func AnthropicUnaryToGemini(resp *AnthropicResponse, modelLabel string, extras .
 
 	deepSeek := deepSeekReplayFromExtras(extras)
 	var deepSeekThinking []AnthropicContentBlock
+	var deepSeekAnswer strings.Builder
+	deepSeekHadTool := false
 	var parts []GeminiPart
 	for _, b := range resp.Content {
 		switch b.Type {
@@ -45,9 +47,13 @@ func AnthropicUnaryToGemini(resp *AnthropicResponse, modelLabel string, extras .
 			}
 		case "text":
 			if b.Text != "" {
+				if deepSeek != nil {
+					deepSeekAnswer.WriteString(b.Text)
+				}
 				parts = append(parts, GeminiPart{Text: b.Text})
 			}
 		case "tool_use":
+			deepSeekHadTool = true
 			deepSeek.store(b.ID, b.Name, deepSeekThinking)
 			args := map[string]any{}
 			if m, ok := b.Input.(map[string]any); ok && m != nil {
@@ -65,6 +71,9 @@ func AnthropicUnaryToGemini(resp *AnthropicResponse, modelLabel string, extras .
 		}
 	}
 
+	if deepSeek != nil && !deepSeekHadTool {
+		deepSeek.storeText(deepSeekAnswer.String(), deepSeekThinking)
+	}
 	out := &GeminiResponse{
 		ResponseID:   resp.ID,
 		ModelVersion: modelLabel,
@@ -106,6 +115,8 @@ func StreamAnthropicToGemini(
 	}
 	deepSeek := deepSeekReplayFromExtras(extras)
 	var deepSeekThinking []AnthropicContentBlock
+	var deepSeekAnswer strings.Builder
+	deepSeekHadTool := false
 	activeTools := make(map[int]*activeTool)
 	thinkingSigs := make(map[int]*strings.Builder)
 	thinkingText := make(map[int]*strings.Builder)
@@ -117,6 +128,7 @@ func StreamAnthropicToGemini(
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	emitToolCall := func(tool *activeTool) error {
+		deepSeekHadTool = true
 		deepSeek.store(tool.id, tool.name, deepSeekThinking)
 		args := decodeToolArgs(tool.buf.String())
 		if len(args) == 0 && len(tool.initialArgs) > 0 {
@@ -231,6 +243,9 @@ func StreamAnthropicToGemini(
 						initialArgs: initArgs,
 					}
 				} else if ev.ContentBlock.Type == "text" && ev.ContentBlock.Text != "" {
+					if deepSeek != nil {
+						deepSeekAnswer.WriteString(ev.ContentBlock.Text)
+					}
 					return emitChunk(&GeminiResponse{
 						ResponseID:   usage.ResponseID,
 						ModelVersion: modelLabel,
@@ -253,6 +268,9 @@ func StreamAnthropicToGemini(
 			switch ev.Delta.Type {
 			case "text_delta":
 				if ev.Delta.Text != "" {
+					if deepSeek != nil {
+						deepSeekAnswer.WriteString(ev.Delta.Text)
+					}
 					return emitChunk(&GeminiResponse{
 						ResponseID:   usage.ResponseID,
 						ModelVersion: modelLabel,
@@ -359,6 +377,9 @@ func StreamAnthropicToGemini(
 		case "message_stop":
 			sawValidEvent = true
 			sentMessageStop = true
+			if deepSeek != nil && !deepSeekHadTool {
+				deepSeek.storeText(deepSeekAnswer.String(), deepSeekThinking)
+			}
 			return emitStopChunk()
 		}
 		return nil
